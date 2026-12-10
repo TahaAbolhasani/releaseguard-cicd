@@ -1,0 +1,80 @@
+
+# =========================================================
+# PROJECT: DevOps Task Manager
+# ENVIRONMENT: Production Lab
+#
+# PURPOSE:
+# Define stable deployment configuration independently
+# from the application image version.
+# =========================================================
+
+# Keep the Compose project identity stable across deployments.
+name: task-manager-production
+
+services:
+
+  app:
+
+    # The CI release artifact provides the immutable image reference.
+    # Fail if DEPLOY_IMAGE is missing or empty.
+    image: "${DEPLOY_IMAGE:?DEPLOY_IMAGE is required}"
+
+    # Preserve the application container name.
+    container_name: task-manager-prod
+
+    # Restart the application after failures or daemon restarts,
+    # unless it was explicitly stopped.
+    restart: unless-stopped
+
+    # Stable host port and application container port.
+    # Bind only to localhost for our educational environment.
+    ports:
+      - "127.0.0.1:5002:5000"
+
+    # Runtime configuration, independent of the image version.
+    environment:
+
+      # Identify the target environment.
+      APP_ENV: production
+
+      # Listen on all interfaces inside the container.
+      APP_HOST: "0.0.0.0"
+
+      # Store SQLite data outside the container writable layer.
+      DB_PATH: /data/tasks.db
+
+    # Mount persistent storage at /data.
+    volumes:
+      - production-data:/data
+
+    # Connect to the dedicated application network.
+    networks:
+      - production-network
+
+# =========================================================
+# PERSISTENT STORAGE
+# =========================================================
+
+volumes:
+
+  production-data:
+
+    # The volume is created and managed independently.
+    external: true
+
+    # Stable Docker Engine volume name.
+    name: task-manager-prod-data
+
+# =========================================================
+# APPLICATION NETWORK
+# =========================================================
+
+networks:
+
+  production-network:
+
+    # Use a separately created Docker network.
+    external: true
+
+    # Stable Docker Engine network name.
+    name: production-network

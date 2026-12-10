@@ -1,0 +1,844 @@
+pipeline {  // CD for Task Manager; immutable CI images only. No database restore; require compatible releases.
+    agent { label 'docker-deployer' }  // Run on the existing deployment agent; do not mutate this Compose project externally during CD.
+
+    options {
+        skipDefaultCheckout() // We explicitly check out the release revision.
+        disableConcurrentBuilds() // Serialize this CD job's deployments.
+        timestamps()  // Timestamp console output; per-stage timeouts reserve separate recovery time.
+        disableRestartFromStage()  // Prevent restart midway through a protected deployment.
+        skipStagesAfterUnstable()  // Stop stages after an unstable result.
+        copyArtifactPermission('devops-task-manager-cd')  // Permit this CD job to read its own historical artifacts.
+    }
+
+    parameters {
+        choice(name: 'ACTION', choices: ['DEPLOY', 'ROLLBACK'],
+               description: 'Select operation mode')  // Deployment or manual rollback.
+        string(name: 'TARGET_CD_BUILD_NUMBER', defaultValue: '',
+               description: 'Successful CD build to restore')  // Manual rollback target.
+        string(name: 'CI_BUILD_NUMBER', defaultValue: '',
+               description: 'Exact successful devops-task-manager-ci build to deploy')  // Identify the exact CI release.
+    }
+
+    environment {
+        CI_JOB_NAME = 'devops-task-manager-ci'  // CI job that owns release artifacts.
+        REGISTRY_IMAGE = 'docker.io/tahaabolhasani/devops-task-manager'  // Allowed private registry repository.
+        COMPOSE_FILE = 'repo/deploy/compose.yaml'  // Exact release checkout; separate from trusted artifact.
+        COMPOSE_PROJECT = 'task-manager-production'  // Stable Compose project identity.
+        APP_CONTAINER = 'task-manager-prod'  // Stable Production container name.
+        APP_SERVICE = 'app'  // Compose service to replace.
+        PRODUCTION_NETWORK = 'production-network'  // Existing external network.
+        PRODUCTION_VOLUME = 'task-manager-prod-data'  // Existing external data volume.
+    }
+
+    stages {
+        stage('Initialize Deployment') {  // Validate request and prepare a clean workspace.
+            options { timeout(time: 2, unit: 'MINUTES') }
+            steps {
+                script {
+                    if (env.JOB_NAME != 'devops-task-manager-cd') {  // Reject accidental execution in another job.
+                        error('This Jenkinsfile is restricted to devops-task-manager-cd.')
+                    }
+                    env.WORKSPACE_READY = 'false'  // Prevent stale artifact access.
+                    env.DEPLOYMENT_STARTED = 'false'
+                    env.DEPLOYMENT_VERIFIED = 'false'
+                    env.RECOVERY_READY = 'false'
+                    env.OPERATION_MODE = params.ACTION == null ? 'DEPLOY' : params.ACTION.toString()
+                    env.REQUESTED_BY = 'UNKNOWN'
+                    env.SOURCE_CI_BUILD = ''
+                    env.TARGET_CD_BUILD = (params.TARGET_CD_BUILD_NUMBER ?: '').trim()
+                }
+                deleteDir()  // Clean workspace before request validation.
+                script {
+                    env.WORKSPACE_READY = 'true'
+                    def action = env.OPERATION_MODE
+                    def ciBuild = (params.CI_BUILD_NUMBER ?: '').trim()
+                    def cdBuild = (env.TARGET_CD_BUILD ?: '')
+
+                    if (!(action in ['DEPLOY', 'ROLLBACK'])) {
+                        error('Invalid ACTION.')
+                    }
+
+                    if (action == 'DEPLOY') {
+                        env.REQUESTED_BY = 'SYSTEM'
+                        if (!(ciBuild ==~ /[1-9][0-9]*/) || cdBuild) {
+                            error('DEPLOY requires only a valid CI_BUILD_NUMBER.')
+                        }
+                        env.SOURCE_CI_BUILD = ciBuild
+                    } else {
+                        def causes = currentBuild.getBuildCauses('hudson.model.Cause$UserIdCause')
+                        if (causes.size() != 1 || !causes[0].userId) {
+                            error('Manual rollback requires an identifiable Jenkins user.')
+                        }
+                        env.REQUESTED_BY = causes[0].userId.toString()
+                        echo "Manual rollback requested by: ${env.REQUESTED_BY}"
+
+                        if (!(cdBuild ==~ /[1-9][0-9]*/) || ciBuild) {
+                            error('ROLLBACK requires only a valid TARGET_CD_BUILD_NUMBER.')
+                        }
+                    }
+                }
+                sh '''
+                    set -eu
+                    echo "===== DEPLOYMENT INITIALIZATION ====="
+                    echo "Node: $NODE_NAME"
+                    echo "CD build: $BUILD_NUMBER"
+                    echo "Operation mode: $OPERATION_MODE"
+                    echo "Source CI build: ${SOURCE_CI_BUILD:-}"
+                    echo "Target CD build: ${TARGET_CD_BUILD:-}"
+                    echo "Workspace: $WORKSPACE"
+                    hostname
+                    whoami
+                    pwd
+                '''
+            }
+        }
+
+        stage('Verify CI Build') {  // Verify the future release.
+            when { expression { env.OPERATION_MODE == 'DEPLOY' } }
+            options { timeout(time: 10, unit: 'MINUTES') }
+            steps {
+                script {
+                    def source = waitForBuild(
+                        runId: "${env.CI_JOB_NAME}#${env.SOURCE_CI_BUILD}",
+                        propagate: false,
+                        propagateAbort: false
+                    )
+                    if (source.result != 'SUCCESS') {
+                        error("Source CI build is not SUCCESS: ${source.result}")
+                    }
+                    echo "Verified successful CI build #${env.SOURCE_CI_BUILD}"
+                }
+            }
+        }
+
+        stage('Verify Target CD Build') {  // Verify the selected historical deployment.
+            when { expression { env.OPERATION_MODE == 'ROLLBACK' } }
+            options { timeout(time: 2, unit: 'MINUTES') }
+            steps {
+                script {
+                    sh '''
+                        set -eu
+                        test "$TARGET_CD_BUILD" -lt "$BUILD_NUMBER" || {
+                            echo "Rollback target must be an earlier CD build." >&2
+                            exit 1
+                        }
+                    '''
+                    def target = waitForBuild(
+                        runId: "${env.JOB_NAME}#${env.TARGET_CD_BUILD}",
+                        propagate: false,
+                        propagateAbort: false
+                    )
+                    if (target.result != 'SUCCESS') {
+                        error("Target CD build is not SUCCESS: ${target.result}")
+                    }
+                    echo "Verified successful target CD #${env.TARGET_CD_BUILD}"
+                }
+            }
+        }
+
+        stage('Retrieve Release Artifact') {  // Retrieve and normalize release metadata.
+            options { timeout(time: 3, unit: 'MINUTES') }
+            steps {
+                script {
+                    if (env.OPERATION_MODE == 'DEPLOY') {
+                        copyArtifacts(
+                            projectName: env.CI_JOB_NAME,
+                            selector: specific(env.SOURCE_CI_BUILD),
+                            filter: 'release.json',
+                            target: '.',
+                            fingerprintArtifacts: true,
+                            optional: false
+                        )
+                    } else if (env.OPERATION_MODE == 'ROLLBACK') {
+                        copyArtifacts(
+                            projectName: env.JOB_NAME,
+                            selector: specific(env.TARGET_CD_BUILD),
+                            filter: 'deployment.json',
+                            target: 'rollback-target',
+                            fingerprintArtifacts: true,
+                            optional: false
+                        )
+                        sh '''
+                            set -eu
+                            jq -es --arg target "$TARGET_CD_BUILD" '
+                                length == 1 and (.[0] |
+                                    (.schema_version == 1) and
+                                    (.status == "SUCCESS") and
+                                    (.cd_build_number == ($target | tonumber)) and
+                                    (.environment == "production") and
+                                    (.container_name == "task-manager-prod") and
+                                    (.network == "production-network") and
+                                    (.volume == "task-manager-prod-data") and
+                                    (.local_image_id | test("^sha256:[a-f0-9]{64}$")) and
+                                    ((.release | type) == "object") and
+                                    (.release.application == "devops-task-manager") and
+                                    ((.release.build_number | type) == "number") and
+                                    (.release.build_number > 0) and
+                                    (.release.build_number == (.release.build_number | floor))
+                                )
+                            ' rollback-target/deployment.json
+                            jq -e '.release' rollback-target/deployment.json > release.json
+                        '''
+                        env.SOURCE_CI_BUILD = sh(
+                            script: "jq -er '.build_number' release.json",
+                            returnStdout: true
+                        ).trim()
+                    } else {
+                        error('Invalid operation mode.')
+                    }
+                }
+                sh '''
+                    set -eu
+                    test -s release.json
+                    ls -lh release.json
+                    cat release.json
+                '''
+            }
+        }
+
+        stage('Validate Release Metadata') {  // Fail closed on unexpected release metadata.
+            options { timeout(time: 2, unit: 'MINUTES') }
+            steps {
+                sh '''
+                    set -eu
+                    jq -es --arg build "$SOURCE_CI_BUILD" --arg registry "$REGISTRY_IMAGE" '
+                        length == 1 and (.[0] |
+                            (.schema_version == 1) and
+                            (.application == "devops-task-manager") and
+                            (.build_number == ($build | tonumber)) and
+                            (.version | test("^[0-9]+[.][0-9]+[.][0-9]+$")) and
+                            (.git_commit | test("^[a-f0-9]{40}$")) and
+                            (.git_short_sha == .git_commit[0:12]) and
+                            (.registry_image == $registry) and
+                            (.digest | test("^sha256:[a-f0-9]{64}$")) and
+                            (.image_reference == ($registry + "@" + .digest)) and
+                            ((.tags | type) == "array") and
+                            ((.tags | index("ci-" + $build)) != null)
+                        )
+                    ' release.json  # Validate one JSON document, correct build, repository and digest.
+                    echo "Release metadata validation PASSED"
+                '''
+                script {
+                    env.APP_VERSION = sh(script: "jq -er '.version' release.json", returnStdout: true).trim()  // Persist app version across stages.
+                    env.SOURCE_SHA = sh(script: "jq -er '.git_commit' release.json", returnStdout: true).trim()  // Persist exact source commit.
+                    env.RELEASE_DIGEST = sh(script: "jq -er '.digest' release.json", returnStdout: true).trim()  // Persist immutable registry digest.
+                    env.DEPLOY_IMAGE = sh(script: "jq -er '.image_reference' release.json", returnStdout: true).trim()  // Persist image reference used by Compose.
+                    echo "Deploying ${env.DEPLOY_IMAGE} from ${env.SOURCE_SHA}"
+                }
+            }
+        }
+
+        stage('Checkout Exact Git Revision') {  // Read deployment config from the exact CI commit, not latest main.
+            options { timeout(time: 5, unit: 'MINUTES') }
+            steps {
+                dir('repo') {  // Separate repository from the release artifact.
+                    checkout(changelog: false, poll: false, scm: scmGit(  // Disable polling and changelog for this checkout.
+                        branches: [[name: env.SOURCE_SHA]],  // Select the release commit.
+                        userRemoteConfigs: [[
+                            url: 'https://github.com/TahaAbolhasani/releaseguard-cicd.git',
+                            credentialsId: 'github-readonly'  // Read-only Git credential.
+                        ]]
+                    ))
+                    sh '''
+                        set -eu
+                        ACTUAL_SHA=$(git rev-parse HEAD)  # Read the checked-out commit.
+                        echo "Expected commit: $SOURCE_SHA"
+                        echo "Actual commit: $ACTUAL_SHA"
+                        test "$ACTUAL_SHA" = "$SOURCE_SHA"  # Reject a mismatched checkout.
+                        test -s deploy/compose.yaml  # Require the historical Compose file.
+                    '''
+                }
+                sh 'test -s release.json && test -s "$COMPOSE_FILE"'  // Require both deployment inputs.
+            }
+        }
+
+        stage('Environment Check') {  // Verify deployment tools; no local Python or Buildx needed.
+            options { timeout(time: 2, unit: 'MINUTES') }
+            steps {
+                sh '''
+                    set -eu
+                    id  # Show effective user and groups.
+                    git --version
+                    jq --version
+                    curl --version
+                    docker version
+                    docker compose version
+                    docker info --format 'Engine: {{.Name}}'  # Check actual Docker Engine connectivity.
+                '''
+            }
+        }
+
+        stage('Deployment Preparation') {
+            options { timeout(time: 3, unit: 'MINUTES') }  // Inspect existing resources; do not create or replace them here.
+            steps {
+                sh '''
+                    set -eu
+                    docker network inspect "$PRODUCTION_NETWORK" >/dev/null  # Require external production network.
+                    docker volume inspect "$PRODUCTION_VOLUME" >/dev/null  # Require external persistent volume.
+
+                    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" config --format json > resolved-compose.json  # Resolve candidate Compose without changing containers.
+
+                    jq -e --arg image "$DEPLOY_IMAGE" --arg container "$APP_CONTAINER" --arg network "$PRODUCTION_NETWORK" --arg volume "$PRODUCTION_VOLUME" --arg project "$COMPOSE_PROJECT" '
+                        (.name == $project) and
+                        ((.services | keys) == ["app"]) and
+                        (.services.app.image == $image) and
+                        (.services.app.container_name == $container) and
+                        (.services.app.build == null) and
+                        (.services.app.restart == "unless-stopped") and
+                        (.services.app.environment.APP_ENV == "production") and
+                        (.services.app.environment.APP_HOST == "0.0.0.0") and
+                        (.services.app.environment.DB_PATH == "/data/tasks.db") and
+                        (.networks["production-network"].external == true) and
+                        (.networks["production-network"].name == $network) and
+                        ((.services.app.networks | keys) == ["production-network"]) and
+                        (.volumes["production-data"].external == true) and
+                        (.volumes["production-data"].name == $volume) and
+                        ((.services.app.volumes | length) == 1) and
+                        any(.services.app.volumes[]; .type == "volume" and .source == "production-data" and .target == "/data" and (.read_only != true)) and
+                        ((.services.app.ports | length) == 1) and
+                        any(.services.app.ports[]; .host_ip == "127.0.0.1" and (.published | tostring) == "5002" and .target == 5000 and .protocol == "tcp")
+                    ' resolved-compose.json  # Validate the complete candidate runtime contract.
+
+                    if docker container inspect "$APP_CONTAINER" >/dev/null 2>&1; then  # Find the current production container; require its project and service identity.
+                        docker inspect "$APP_CONTAINER" --format '{{json .}}' | jq -e --arg project "$COMPOSE_PROJECT" --arg service "$APP_SERVICE" '
+                            .Config.Labels["com.docker.compose.project"] == $project and
+                            .Config.Labels["com.docker.compose.service"] == $service
+                        '  # Reject unrelated Compose ownership.
+                        docker inspect "$APP_CONTAINER" --format '{{json .}}' | jq '{container_id: .Id, image_id: .Image, image_reference: .Config.Image, ci_build_number: .Config.Labels["ci.jenkins.build-number"], version: .Config.Labels["org.opencontainers.image.version"], git_commit: .Config.Labels["org.opencontainers.image.revision"]}' > previous-release.json  # Snapshot old image, build, version and Git commit.
+                        CURRENT_BUILD=$(jq -er '.ci_build_number | select(type == "string" and test("^[1-9][0-9]*$"))' previous-release.json)  # Read current CI build number.
+                        if [ "$OPERATION_MODE" = "DEPLOY" ]; then  # Apply build ordering only to normal deployments.
+                            test "$SOURCE_CI_BUILD" -ge "$CURRENT_BUILD" || { echo "Refusing older CI build"; exit 1; }
+                        elif [ "$OPERATION_MODE" = "ROLLBACK" ]; then  # Allow a verified historical release.
+                            echo "Manual rollback: CI build $CURRENT_BUILD -> $SOURCE_CI_BUILD"
+                        else
+                            echo "Invalid operation mode" >&2
+                            exit 1
+                        fi
+                        if [ "$SOURCE_CI_BUILD" = "$CURRENT_BUILD" ]; then  # Allow equal build only for identical release.
+                            test "$(jq -er '.image_reference' previous-release.json)" = "$DEPLOY_IMAGE"  # Compare immutable references, not local ID against registry digest.
+                        fi
+                    else
+                        echo "No existing Production container; use the separate bootstrap procedure." >&2
+                        exit 1
+                    fi
+                    cat previous-release.json  # Print the saved prior release.
+                '''
+                archiveArtifacts artifacts: 'previous-release.json', fingerprint: true  // Archive before any production mutation.
+            }
+        }
+
+        stage('Verify Previous Successful Deployment') {  // Match current runtime with the last stable deployment record.
+            when { expression { env.OPERATION_MODE == 'DEPLOY' } }  // Automatic recovery preparation only.
+            options { timeout(time: 3, unit: 'MINUTES') }
+            steps {
+                copyArtifacts(  // Retrieve a prior CD artifact from the controller.
+                    projectName: env.JOB_NAME,
+                    selector: lastSuccessful(stable: true),  // Require SUCCESS; exclude unstable and preflight runs.
+                    filter: 'deployment.json',
+                    target: 'last-successful',  // Keep historical record separate.
+                    fingerprintArtifacts: true,
+                    optional: false
+                )
+                sh '''
+                    set -eu
+                    jq -e --slurpfile previous previous-release.json '
+                        (.schema_version == 1) and
+                        (.status == "SUCCESS") and
+                        (.environment == "production") and
+                        (.release.application == "devops-task-manager") and
+                        (.container_name == "task-manager-prod") and
+                        (.network == "production-network") and
+                        (.volume == "task-manager-prod-data") and
+                        (.release.version == $previous[0].version) and
+                        ((.release.build_number | tostring) == $previous[0].ci_build_number) and
+                        (.release.git_commit == $previous[0].git_commit) and
+                        (.release.image_reference == $previous[0].image_reference) and
+                        (.local_image_id == $previous[0].image_id)
+                    ' last-successful/deployment.json  # Compare historical metadata with the observed runtime.
+                    echo "Previous successful deployment identity verified"
+                '''
+            }
+        }
+
+        stage('Prepare Rollback') {
+            when { expression { env.OPERATION_MODE == 'DEPLOY' } }  // Automatic recovery preparation only.
+            options { timeout(time: 5, unit: 'MINUTES') }
+            steps {  // Validate recovery metadata and the existing production runtime.
+                sh '''
+                    set -eu
+                    jq -e --arg registry "$REGISTRY_IMAGE" '
+                        (.container_id | test("^[a-f0-9]{64}$")) and
+                        (.image_id | test("^sha256:[a-f0-9]{64}$")) and
+                        (.image_reference | startswith($registry + "@")) and
+                        (.image_reference | split("@") | length == 2) and
+                        (.image_reference | split("@")[1] | test("^sha256:[a-f0-9]{64}$")) and
+                        (.git_commit | test("^[a-f0-9]{40}$")) and
+                        (.version | test("^[0-9]+[.][0-9]+[.][0-9]+$")) and
+                        (.ci_build_number | test("^[1-9][0-9]*$"))
+                    ' previous-release.json  # Require valid old release metadata.
+
+                    PREVIOUS_SHA=$(jq -er '.git_commit' previous-release.json)  # Read exact previous Git commit.
+                    git -C repo show "${PREVIOUS_SHA}:deploy/compose.yaml" > rollback-compose.yaml  # Extract historical Compose without changing checkout.
+                    test -s rollback-compose.yaml  # Reject missing or empty recovery config.
+                '''
+                script {
+                    env.PREVIOUS_IMAGE = sh(script: "jq -er '.image_reference' previous-release.json", returnStdout: true).trim()  // Store previous immutable image reference.
+                    env.PREVIOUS_IMAGE_ID = sh(script: "jq -er '.image_id' previous-release.json", returnStdout: true).trim()  // Store previous local image ID.
+                    env.PREVIOUS_VERSION = sh(script: "jq -er '.version' previous-release.json", returnStdout: true).trim()  // Store previous app version.
+                    verifyRuntime(env.PREVIOUS_IMAGE, env.PREVIOUS_IMAGE_ID, env.PREVIOUS_VERSION)  // Reuse the same runtime checks for old, new and restored versions.
+                }
+            }
+        }
+
+        stage('Ensure Rollback Image') {  // Ensure the previous image is available before deployment.
+            when { expression { env.OPERATION_MODE == 'DEPLOY' } }  // Automatic recovery preparation only.
+            options { timeout(time: 8, unit: 'MINUTES') }
+            steps {
+                script {
+                    ensureRollbackImage()  // Local-first check with read-only registry fallback.
+                }
+            }
+        }
+
+        stage('Validate and Archive Recovery Package') {  // Validate and archive the recovery plan before deployment.
+            when { expression { env.OPERATION_MODE == 'DEPLOY' } }  // Automatic recovery preparation only.
+            options { timeout(time: 3, unit: 'MINUTES') }
+            steps {
+                sh '''
+                    set -eu
+
+                    PREVIOUS_IMAGE=$(jq -er '.image_reference' previous-release.json)  # Read the previous immutable reference.
+
+                    DEPLOY_IMAGE="$PREVIOUS_IMAGE" docker compose \
+                        -p "$COMPOSE_PROJECT" \
+                        -f rollback-compose.yaml \
+                        config --format json > rollback-resolved-compose.json  # Resolve old Compose using old image only for this command.
+
+                    jq -e \
+                        --arg image "$PREVIOUS_IMAGE" \
+                        --arg container "$APP_CONTAINER" \
+                        --arg network "$PRODUCTION_NETWORK" \
+                        --arg volume "$PRODUCTION_VOLUME" \
+                        --arg project "$COMPOSE_PROJECT" '
+                            (.name == $project) and
+                            ((.services | keys) == ["app"]) and
+                            (.services.app.image == $image) and
+                            (.services.app.container_name == $container) and
+                            (.services.app.build == null) and
+                            (.services.app.restart == "unless-stopped") and
+                            (.services.app.environment.APP_ENV == "production") and
+                            (.services.app.environment.APP_HOST == "0.0.0.0") and
+                            (.services.app.environment.DB_PATH == "/data/tasks.db") and
+                            (.networks["production-network"].external == true) and
+                            (.networks["production-network"].name == $network) and
+                            ((.services.app.networks | keys) == ["production-network"]) and
+                            (.volumes["production-data"].external == true) and
+                            (.volumes["production-data"].name == $volume) and
+                            ((.services.app.volumes | length) == 1) and
+                            any(.services.app.volumes[];
+                                .type == "volume" and
+                                .source == "production-data" and
+                                .target == "/data" and
+                                (.read_only != true)) and
+                            ((.services.app.ports | length) == 1) and
+                            any(.services.app.ports[];
+                                .host_ip == "127.0.0.1" and
+                                (.published | tostring) == "5002" and
+                                .target == 5000 and
+                                .protocol == "tcp")
+                        ' rollback-resolved-compose.json  # Check recovery image, port, environment, network and volume.
+
+                    echo "Recovery configuration validation PASSED"
+                '''
+
+                archiveArtifacts(
+                    artifacts: 'previous-release.json,rollback-compose.yaml,rollback-resolved-compose.json,last-successful/deployment.json',  // Store recovery inputs plus historical evidence.
+                    fingerprint: true
+                )
+                script {
+                    env.RECOVERY_READY = 'true'  // Set only after validation and archive succeed.
+                }
+            }
+        }
+
+        stage('Pull Docker Image') {  // Ensure the requested immutable image is available.
+            options { timeout(time: 10, unit: 'MINUTES') }
+            steps {
+                script {
+                    def pullRequired = true
+
+                    if (env.OPERATION_MODE == 'ROLLBACK') {
+                        pullRequired = sh(
+                            returnStatus: true,
+                            script: 'docker image inspect "$DEPLOY_IMAGE" >/dev/null 2>&1'
+                        ) != 0  // Prefer the local rollback image.
+                    }
+
+                    if (pullRequired) {
+                        withCredentials([usernamePassword(
+                            credentialsId: 'dockerhub-pull',
+                            usernameVariable: 'DOCKERHUB_USER',
+                            passwordVariable: 'DOCKERHUB_TOKEN'
+                        )]) {
+                            sh '''
+                                set +x
+                                set -eu
+                                DOCKER_CONFIG=$(mktemp -d)
+                                export DOCKER_CONFIG
+                                trap 'docker logout docker.io >/dev/null 2>&1 || true; rm -rf -- "$DOCKER_CONFIG"' EXIT
+                                printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USER" --password-stdin
+                                docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" pull "$APP_SERVICE"
+                            '''
+                        }
+                    } else {
+                        echo 'Rollback target image is available locally.'
+                    }
+
+                    env.EXPECTED_IMAGE_ID = sh(
+                        script: 'docker image inspect "$DEPLOY_IMAGE" --format "{{.Id}}"',
+                        returnStdout: true
+                    ).trim()
+                }
+                sh '''
+                    set -eu
+
+                    docker image inspect "$DEPLOY_IMAGE" --format '{{json .Config.Labels}}' | jq -e --arg build "$SOURCE_CI_BUILD" --arg version "$APP_VERSION" --arg sha "$SOURCE_SHA" '
+                        .["ci.jenkins.build-number"] == $build and
+                        .["org.opencontainers.image.version"] == $version and
+                        .["org.opencontainers.image.revision"] == $sha
+                    '  # Validate image provenance.
+
+                    if [ "$OPERATION_MODE" = "ROLLBACK" ]; then
+                        HISTORICAL_ID=$(jq -er '.local_image_id | select(test("^sha256:[a-f0-9]{64}$"))' rollback-target/deployment.json)
+                        test "$EXPECTED_IMAGE_ID" = "$HISTORICAL_ID"  # Match the historical deployment image.
+                    fi
+
+                    echo "Image ready: $EXPECTED_IMAGE_ID"
+                '''
+            }
+        }
+
+        stage('Deploy Application') {  // Shared deployment and manual rollback operation.
+            options { timeout(time: 7, unit: 'MINUTES') }
+            steps {
+                script {
+                    if (env.OPERATION_MODE == 'DEPLOY') {
+                        if (env.RECOVERY_READY != 'true') {
+                            error('Recovery package is not ready; refusing deployment.')
+                        }
+                        verifyRuntime(env.PREVIOUS_IMAGE, env.PREVIOUS_IMAGE_ID, env.PREVIOUS_VERSION)
+                    } else if (env.OPERATION_MODE == 'ROLLBACK') {
+                        echo 'Manual rollback does not require current application health.'
+                    } else {
+                        error('Invalid operation mode.')
+                    }
+                }
+                sh '''
+                    set -eu
+
+                    test "$(docker inspect "$APP_CONTAINER" --format '{{.Id}}')" = "$(jq -er '.container_id' previous-release.json)"  # Reject unexpected container replacement.
+
+                    docker inspect "$APP_CONTAINER" --format '{{json .}}' | jq -e --arg project "$COMPOSE_PROJECT" --arg service "$APP_SERVICE" '
+                        .Config.Labels["com.docker.compose.project"] == $project and
+                        .Config.Labels["com.docker.compose.service"] == $service
+                    '  # Recheck production ownership.
+
+                    if [ "$OPERATION_MODE" = "DEPLOY" ]; then
+                        test "$(docker image inspect "$PREVIOUS_IMAGE" --format '{{.Id}}')" = "$PREVIOUS_IMAGE_ID"  # Recheck automatic recovery image.
+                    fi
+
+                    test "$(docker image inspect "$DEPLOY_IMAGE" --format '{{.Id}}')" = "$EXPECTED_IMAGE_ID"  # Recheck requested image.
+
+                    docker network inspect "$PRODUCTION_NETWORK" >/dev/null
+                    docker volume inspect "$PRODUCTION_VOLUME" >/dev/null
+
+                    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" config --format json > deployment-recheck.json
+                    jq -es 'length == 2 and .[0] == .[1]' resolved-compose.json deployment-recheck.json  # Reject configuration drift.
+                '''
+                script {
+                    env.DEPLOYMENT_STARTED = 'true'  // Set before any production mutation.
+                }
+                sh '''
+                    set -eu
+                    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" up -d --no-build --pull never "$APP_SERVICE"
+                    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" ps
+                '''
+            }
+        }
+
+        stage('Verify Deployment') {  // Verify the new container and application.
+            options { timeout(time: 5, unit: 'MINUTES') }
+            steps {
+                script {
+                    verifyRuntime(env.DEPLOY_IMAGE, env.EXPECTED_IMAGE_ID, env.APP_VERSION)  // Check new runtime, HTTP endpoints and database read.
+                    env.DEPLOYMENT_VERIFIED = 'true'  // Later audit failures must not roll back a healthy release.
+                }
+            }
+        }
+
+        stage('Record Deployment') {  // Record the verified deployment for future recovery.
+            options { timeout(time: 3, unit: 'MINUTES') }
+            steps {
+                sh '''
+                    set -eu
+                    CONTAINER_ID=$(docker inspect "$APP_CONTAINER" --format '{{.Id}}')  # Read actual container ID.
+                    CONTAINER_IP=$(docker inspect "$APP_CONTAINER" --format '{{(index .NetworkSettings.Networks "production-network").IPAddress}}')  # Read current production-network IP.
+                    DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)  # Record UTC deployment time.
+                    jq -n --slurpfile release release.json --arg mode "$OPERATION_MODE" --arg cd_build "$BUILD_NUMBER" --arg id "$CONTAINER_ID" --arg ip "$CONTAINER_IP" --arg image_id "$EXPECTED_IMAGE_ID" --arg time "$DEPLOYED_AT" --arg container "$APP_CONTAINER" --arg network "$PRODUCTION_NETWORK" --arg volume "$PRODUCTION_VOLUME" '
+                        {schema_version: 1, status: "SUCCESS", operation: $mode, cd_build_number: ($cd_build | tonumber), release: $release[0], deployed_at: $time, container_name: $container, container_id: $id, container_ip: $ip, local_image_id: $image_id, network: $network, volume: $volume, environment: "production"}
+                    ' > deployment.json  # Write the successful deployment record.
+                    cat deployment.json
+                '''
+                script {
+                    if (env.OPERATION_MODE == 'ROLLBACK') {
+                        recordManualRollback('SUCCESS', 'VERIFIED')
+                        archiveArtifacts artifacts: 'deployment.json,release.json,rollback.json,rollback-target/deployment.json', fingerprint: true
+                    } else {
+                        archiveArtifacts artifacts: 'deployment.json,release.json', fingerprint: true
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {  // Report successful deployment.
+            script {
+                if (env.OPERATION_MODE == 'ROLLBACK') {
+                    echo "MANUAL ROLLBACK SUCCESS: restored ${env.APP_VERSION} from CD #${env.TARGET_CD_BUILD}"
+                } else {
+                    echo "CD SUCCESS: CI #${env.SOURCE_CI_BUILD}, version ${env.APP_VERSION}"
+                }
+            }
+        }
+        unsuccessful {  // Handle failed, aborted or otherwise unsuccessful CD.
+            script {
+                if (env.OPERATION_MODE == 'DEPLOY' && env.DEPLOYMENT_STARTED == 'true' && env.DEPLOYMENT_VERIFIED != 'true' && env.RECOVERY_READY == 'true') {  // Rollback only after mutation starts, before verification, with recovery ready; retain original failure.
+                    echo 'Deployment was attempted but not verified. Automatic rollback starting.'
+                    def recoveryStatus = 'FAILURE'  // Assume failure until recovery verification passes.
+                    def recoveryPhase = 'INITIALIZE'  // Track phase for audit.
+                    try {
+                        timeout(time: 12, unit: 'MINUTES') {  // Independent recovery time budget.
+                            recoveryPhase = 'CHECK_TARGET'  // Check ownership; missing container allowed after partial recreate.
+                            sh '''
+                                set -eu
+                                docker info >/dev/null  # Verify Engine connectivity before recovery.
+                                docker network inspect "$PRODUCTION_NETWORK" >/dev/null  # Require existing production network.
+                                docker volume inspect "$PRODUCTION_VOLUME" >/dev/null  # Require existing data volume.
+                                test -s previous-release.json  # Require saved previous metadata.
+                                test -s rollback-compose.yaml  # Require saved Compose.
+                                test -s rollback-resolved-compose.json  # Require validated resolved recovery plan.
+                                docker ps -a --filter "name=^/${APP_CONTAINER}$" --format '{{.ID}}' > rollback-target.txt  # Find only the exact production container.
+                                if [ -s rollback-target.txt ]; then  # If present, verify ownership and old/new image identity.
+                                    docker inspect "$APP_CONTAINER" --format '{{json .}}' | jq -e \
+                                        --arg project "$COMPOSE_PROJECT" --arg service "$APP_SERVICE" \
+                                        --arg old "$PREVIOUS_IMAGE_ID" --arg new "$EXPECTED_IMAGE_ID" '
+                                            (.Config.Labels["com.docker.compose.project"] == $project) and
+                                            (.Config.Labels["com.docker.compose.service"] == $service) and
+                                            (.Image == $old or .Image == $new)
+                                        '  # Refuse unrelated containers or unexpected images.
+                                fi
+                            '''
+                            sh(returnStatus: true, script: 'docker logs --tail 100 "$APP_CONTAINER" > failed-deployment.log 2>&1')  // Save failed candidate logs before replacing it.
+                            recoveryPhase = 'ENSURE_IMAGE'  // Check old image availability again.
+                            ensureRollbackImage()  // Use registry fallback only if needed.
+                            recoveryPhase = 'RESTORE'  // Start restoration phase.
+                            sh '''
+                                set -eu
+                                DEPLOY_IMAGE="$PREVIOUS_IMAGE" docker compose -p "$COMPOSE_PROJECT" \
+                                    -f rollback-compose.yaml config --format json > rollback-recheck.json  # Resolve old YAML again before restoring.
+                                jq -e -s 'length == 2 and .[0] == .[1]' \
+                                    rollback-resolved-compose.json rollback-recheck.json  # Compare against saved recovery plan.
+                                DEPLOY_IMAGE="$PREVIOUS_IMAGE" docker compose -p "$COMPOSE_PROJECT" \
+                                    -f rollback-compose.yaml up -d --no-build --pull never "$APP_SERVICE"  # Restore prior image; never rebuild or remove external resources.
+                            '''
+                            recoveryPhase = 'VERIFY'  // Start restored-service verification.
+                            verifyRuntime(env.PREVIOUS_IMAGE, env.PREVIOUS_IMAGE_ID, env.PREVIOUS_VERSION)  // Verify restored identity, health, version and database read.
+                            recoveryStatus = 'SUCCESS'  // Only mark success after verification.
+                            recoveryPhase = 'VERIFIED'
+                        }
+                    } catch (Exception recoveryFailure) {
+                        echo "CRITICAL: rollback failed or was interrupted at ${recoveryPhase}. Manual recovery required."  // Do not claim restoration if recovery failed or was interrupted.
+                    } finally {
+                        try {  // Report attempted release and recovery result without a second rollback.
+                            timeout(time: 2, unit: 'MINUTES') {  // Separate audit time budget.
+                                withEnv(["ROLLBACK_STATUS=${recoveryStatus}", "ROLLBACK_PHASE=${recoveryPhase}"]) {  // Pass recovery result to the shell.
+                                    sh '''
+                                        set -eu
+                                        OBSERVED_ID=$(docker inspect "$APP_CONTAINER" --format '{{.Id}}' 2>/dev/null || true)  # Capture observed container, if available.
+                                        OBSERVED_IMAGE=$(docker inspect "$APP_CONTAINER" --format '{{.Image}}' 2>/dev/null || true)  # Capture observed image, if available.
+                                        jq -n --slurpfile previous previous-release.json --slurpfile attempted release.json \
+                                            --arg status "$ROLLBACK_STATUS" --arg phase "$ROLLBACK_PHASE" \
+                                            --arg cd "$BUILD_NUMBER" --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                                            --arg id "$OBSERVED_ID" --arg image "$OBSERVED_IMAGE" '
+                                                {schema_version: 1, status: $status, phase: $phase,
+                                                 cd_build_number: ($cd | tonumber), recorded_at: $time,
+                                                 attempted_release: $attempted[0], previous_release: $previous[0],
+                                                 observed_container_id: (if $id == "" then null else $id end),
+                                                 observed_image_id: (if $image == "" then null else $image end)}
+                                            ' > rollback.json  # Write recovery report.
+                                        cat rollback.json
+                                    '''
+                                    archiveArtifacts artifacts: 'rollback.json,release.json,failed-deployment.log', fingerprint: true  // Archive report, candidate manifest and failed logs.
+                                }
+                            }
+                        } catch (Exception reportFailure) {
+                            echo 'CRITICAL: could not persist rollback report. Review console and recovery artifacts.'  // Reporting failure does not trigger another rollback.
+                        }
+                    }
+                    if (recoveryStatus == 'SUCCESS') {  // Check recovery outcome, not overall CD result.
+                        echo "ROLLBACK SUCCESS: restored ${env.PREVIOUS_VERSION}; original CD remains unsuccessful."
+                    } else {
+                        echo 'ROLLBACK FAILURE: Production state requires manual investigation.'
+                    }
+                } else if (env.OPERATION_MODE == 'ROLLBACK' && env.WORKSPACE_READY != 'true') {
+                    echo 'Manual rollback stopped before workspace initialization; no report generated.'
+                } else if (env.OPERATION_MODE == 'ROLLBACK') {
+                    def phase = env.DEPLOYMENT_VERIFIED == 'true' ? 'AUDIT_FAILED' : (env.DEPLOYMENT_STARTED == 'true' ? 'RESTORE_OR_VERIFY_FAILED' : 'PRECHECK_FAILED')
+                    echo "MANUAL ROLLBACK UNSUCCESSFUL: ${phase}"
+                    try {
+                        timeout(time: 2, unit: 'MINUTES') {
+                            recordManualRollback('FAILURE', phase)
+                            archiveArtifacts artifacts: 'rollback.json', fingerprint: true
+                        }
+                    } catch (Exception reportFailure) {
+                        echo 'Manual rollback report could not be archived.'
+                    }
+                    if (env.DEPLOYMENT_STARTED == 'true') {
+                        echo 'Production state requires investigation; no automatic reversal will be attempted.'
+                    }
+                } else if (env.DEPLOYMENT_VERIFIED == 'true') {  // A verified candidate stays deployed after audit failure.
+                    echo 'CD reporting failed after verification. Keeping the verified release; reconcile the deployment history before another release.'
+                } else {
+                    echo 'No rollback required: Production mutation did not start (or recovery was not prepared).'  // No mutation or no prepared recovery; do not replace Production.
+                }
+            }
+        }
+        cleanup {  // Final diagnostics only; do not mask original result.
+            script {
+                try {
+                    timeout(time: 1, unit: 'MINUTES') {
+                        sh(returnStatus: true, script: 'docker ps -a --filter "name=^/${APP_CONTAINER}$"')  // Show exact production container state.
+                        sh(returnStatus: true, script: 'docker logs --tail 30 "$APP_CONTAINER" 2>&1')  // Show recent application logs.
+                    }
+                } catch (Exception diagnosticFailure) {
+                    echo 'Final diagnostics unavailable.'
+                }
+            }
+            echo 'CD finished. No explicit deletion of external volume or network was performed.'
+        }
+    }
+}
+
+def ensureRollbackImage() {  // Shared local-first recovery image check; called before deployment and during rollback.
+    int localStatus = sh(returnStatus: true, script: '''
+        set -eu
+        docker image inspect "$PREVIOUS_IMAGE" >/dev/null 2>&1  # Check immutable reference in local Engine.
+    ''')
+    if (localStatus != 0) {  // Nonzero local check triggers registry fallback instead of failing immediately.
+        echo 'Previous image reference unavailable locally; attempting registry pull by digest.'
+        withCredentials([usernamePassword(  // Bind read-only Docker Hub credentials.
+            credentialsId: 'dockerhub-pull',
+            usernameVariable: 'DOCKERHUB_USER',
+            passwordVariable: 'DOCKERHUB_TOKEN'
+        )]) {
+            sh '''
+                set +x  # Disable tracing for credentials.
+                set -eu
+                DOCKER_CONFIG=$(mktemp -d)  # Create private temporary auth directory.
+                export DOCKER_CONFIG  # Use isolated Docker CLI settings.
+                trap 'docker logout docker.io >/dev/null 2>&1 || true; rm -rf -- "$DOCKER_CONFIG"' EXIT  # Clean credentials on shell exit.
+                printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USER" --password-stdin  # Authenticate using stdin.
+                docker pull "$PREVIOUS_IMAGE"  # Pull exact previous digest.
+            '''
+        }
+    } else {
+        echo 'Previous image is available locally.'
+    }
+    sh '''
+        set -eu
+        test "$(docker image inspect "$PREVIOUS_IMAGE" --format '{{.Id}}')" = "$PREVIOUS_IMAGE_ID"  # Verify recovered local ID against saved ID.
+        echo "Rollback image identity verified"
+    '''
+}
+
+def verifyRuntime(String imageReference, String imageId, String version) {  // Shared runtime contract for old, candidate and restored releases; Python runs inside app container.
+    withEnv(["VERIFY_IMAGE_REFERENCE=${imageReference}", "VERIFY_IMAGE_ID=${imageId}", "VERIFY_VERSION=${version}"]) {  // Pass expected identity and version to shell.
+        sh '''
+            set -eu
+            docker inspect "$APP_CONTAINER" --format '{{json .}}' | jq -e \
+                --arg reference "$VERIFY_IMAGE_REFERENCE" --arg image "$VERIFY_IMAGE_ID" \
+                --arg project "$COMPOSE_PROJECT" --arg service "$APP_SERVICE" \
+                --arg network "$PRODUCTION_NETWORK" --arg volume "$PRODUCTION_VOLUME" '
+                    (.Config.Image == $reference) and
+                    (.Image == $image) and
+                    (.Config.Labels["com.docker.compose.project"] == $project) and
+                    (.Config.Labels["com.docker.compose.service"] == $service) and
+                    (.Config.User == "appuser") and
+                    (.HostConfig.RestartPolicy.Name == "unless-stopped") and
+                    (.Config.Env | index("APP_ENV=production") != null) and
+                    (.Config.Env | index("DB_PATH=/data/tasks.db") != null) and
+                    (.NetworkSettings.Networks | has($network)) and
+                    any(.Mounts[]; .Type == "volume" and .Name == $volume and .Destination == "/data" and .RW == true) and
+                    any(.HostConfig.PortBindings["5000/tcp"][]; .HostIp == "127.0.0.1" and .HostPort == "5002")
+                '  # Verify actual image, ownership, runtime settings, mounts and port.
+            READY=0  # Application readiness is separate from container startup.
+            for attempt in $(seq 1 20); do  # Retry transient startup failures up to 20 times.
+                echo "Runtime health attempt: $attempt (expected $VERIFY_VERSION)"
+                if docker exec -e EXPECTED_VERSION="$VERIFY_VERSION" "$APP_CONTAINER" python -c 'import json, os, urllib.request; base="http://127.0.0.1:5000"; get=lambda path: json.load(urllib.request.urlopen(base+path, timeout=3)); health=get("/health"); version=get("/version"); tasks=get("/api/tasks"); assert health["status"]=="healthy"; assert version["version"]==os.environ["EXPECTED_VERSION"]; assert version["environment"]=="production"; assert isinstance(tasks,list); print("Health, version, environment and database read PASSED")'; then  # Request real internal HTTP endpoints and read SQLite via API.
+                    READY=1  # Mark ready only when all assertions pass.
+                    break  # Stop retrying on success.
+                fi
+                sleep 3  # Wait before next attempt.
+            done
+            test "$READY" = 1  # Fail unless application passed checks.
+            test "$(docker inspect "$APP_CONTAINER" --format '{{.State.Running}}')" = true  # Require container still running.
+            echo "Runtime verification PASSED: $VERIFY_VERSION"  # Report verified runtime.
+        '''
+    }
+}
+
+
+def recordManualRollback(String status, String phase) {  // Record manual recovery outcome.
+    withEnv(["MANUAL_STATUS=${status}", "MANUAL_PHASE=${phase}"]) {
+        sh '''
+            set -eu
+            OBSERVED_ID=$(docker inspect "$APP_CONTAINER" --format '{{.Id}}' 2>/dev/null || true)
+            OBSERVED_IMAGE=$(docker inspect "$APP_CONTAINER" --format '{{.Image}}' 2>/dev/null || true)
+
+            jq -n --arg requester "${REQUESTED_BY:-UNKNOWN}" --arg status "$MANUAL_STATUS" --arg phase "$MANUAL_PHASE" \
+                --arg build "$BUILD_NUMBER" --arg target "${TARGET_CD_BUILD:-}" \
+                --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                --arg id "$OBSERVED_ID" --arg image "$OBSERVED_IMAGE" \
+                --arg started "${DEPLOYMENT_STARTED:-false}" \
+                --arg verified "${DEPLOYMENT_VERIFIED:-false}" '
+                {
+                    schema_version: 1,
+                    operation: "MANUAL_ROLLBACK",
+                    requested_by: $requester,
+                    status: $status,
+                    phase: $phase,
+                    cd_build_number: ($build | tonumber),
+                    target_cd_build_number: $target,
+                    recorded_at: $time,
+                    deployment_started: ($started == "true"),
+                    deployment_verified: ($verified == "true"),
+                    observed_container_id: $id,
+                    observed_image_id: $image
+                }
+            ' > rollback.json
+
+            if [ -s previous-release.json ]; then
+                jq --slurpfile previous previous-release.json '. + {previous_release: $previous[0]}' rollback.json > rollback-report.tmp
+                mv rollback-report.tmp rollback.json
+            fi
+
+            if [ -s release.json ]; then
+                jq --slurpfile target release.json '. + {target_release: $target[0]}' rollback.json > rollback-report.tmp
+                mv rollback-report.tmp rollback.json
+            fi
+
+            cat rollback.json
+        '''
+    }
+}

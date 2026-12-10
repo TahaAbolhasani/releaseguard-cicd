@@ -1,0 +1,14 @@
+.git/
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+reports/
+*.db
+*.sqlite3
+.env
+*.log
+tests/
+Jenkinsfile
+README.md

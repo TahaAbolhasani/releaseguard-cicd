@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>DevOps Task Manager</title>
+<style>
+body {
+    background: #0f172a;
+    color: #e2e8f0;
+    font-family: Arial, sans-serif;
+    max-width: 1000px;
+    margin: 40px auto;
+    padding: 20px;
+}
+input, select, button {
+    padding: 10px;
+    margin: 5px;
+    border-radius: 6px;
+    border: 0;
+}
+button {
+    background: #2563eb;
+    color: white;
+    cursor: pointer;
+}
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #1e293b;
+}
+td, th {
+    padding: 12px;
+    text-align: left;
+    border-bottom: 1px solid #334155;
+}
+.stats {
+    display: flex;
+    gap: 15px;
+    margin: 20px 0;
+}
+.card {
+    background: #1e293b;
+    padding: 20px;
+    flex: 1;
+    border-radius: 8px;
+}
+</style>
+</head>
+<body>
+<h1>DevOps Task Manager</h1>
+<p id="version"></p>
+
+<div class="stats">
+    <div class="card">Total: <strong id="total">0</strong></div>
+    <div class="card">Pending: <strong id="pending">0</strong></div>
+    <div class="card">Completed: <strong id="done">0</strong></div>
+</div>
+
+<input id="title" placeholder="Enter task title">
+<select id="priority">
+    <option value="low">Low</option>
+    <option value="medium" selected>Medium</option>
+    <option value="high">High</option>
+</select>
+<button onclick="addTask()">Add Task</button>
+
+<table>
+<thead>
+<tr>
+<th>ID</th><th>Task</th><th>Priority</th>
+<th>Status</th><th>Action</th>
+</tr>
+</thead>
+<tbody id="tasks"></tbody>
+</table>
+
+<script>
+async function loadTasks() {
+    const tasks = await fetch('/api/tasks').then(r => r.json());
+
+    document.getElementById('total').textContent = tasks.length;
+    document.getElementById('pending').textContent =
+        tasks.filter(t => t.status === 'pending').length;
+    document.getElementById('done').textContent =
+        tasks.filter(t => t.status === 'done').length;
+
+    const body = document.getElementById('tasks');
+    body.replaceChildren();
+
+    tasks.forEach(t => {
+        const row = body.insertRow();
+
+        [t.id, t.title, t.priority].forEach(value => {
+            row.insertCell().textContent = value;
+        });
+
+        const select = document.createElement('select');
+        ['pending', 'in_progress', 'done'].forEach(status => {
+            select.add(new Option(status, status));
+        });
+        select.value = t.status;
+        select.onchange = () => updateTask(t.id, select.value);
+        row.insertCell().appendChild(select);
+
+        const button = document.createElement('button');
+        button.textContent = 'Delete';
+        button.onclick = () => deleteTask(t.id);
+        row.insertCell().appendChild(button);
+    });
+}
+
+async function addTask() {
+    const title = document.getElementById('title');
+    const priority = document.getElementById('priority').value;
+    if (!title.value.trim()) return;
+
+    const response = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({title: title.value, priority})
+    });
+
+    if (response.ok) {
+        title.value = '';
+        loadTasks();
+    }
+}
+
+async function updateTask(id, status) {
+    await fetch('/api/tasks/' + id, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({status})
+    });
+    loadTasks();
+}
+
+async function deleteTask(id) {
+    await fetch('/api/tasks/' + id, {method: 'DELETE'});
+    loadTasks();
+}
+
+fetch('/version').then(r => r.json()).then(data => {
+    document.getElementById('version').textContent =
+        'Version: ' + data.version + ' | Environment: ' + data.environment;
+});
+
+loadTasks();
+</script>
+</body>
+</html>
